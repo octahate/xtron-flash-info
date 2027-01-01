@@ -3,10 +3,11 @@
 A lightweight (~37 KB) standalone UF2 utility for the **Ovobot Xtron Pro** (STM32F412RE) that inspects and manages the 16 MB external W25Q128 SPI flash across all Xtron Pro emulators without touching Ovobot's FTL or MakeCode/Arcade apps.
 
 ## Features
-- **Page 1 — `FLASH 16MB` Overview:** Visual stacked storage bar + exact KB/MB and 64 KB block counts for **Xtron OS**, **Arduboy FX** (`ABFXCART` / `0xAB`), **Game Boy ROMs** (`GBROMS01` / `0x6B`), **GB Saves** (`GBSAVE01` / `0x6C`), **PICO-8 Carts** (`P8CART01` / `0x6D`), **P8 Saves** (`P8SAVE01` / `0x6E`), and **Free Space**.
-- **Page 2 — `GAME BOY ROMS`:** Scrollable per-ROM size list with **`A: DELETE`** + confirmation screen and safe in-place compaction that reclaims freed 64 KB blocks immediately.
-- **Page 3 — `PICO-8 CARTS`:** Scrollable per-cart size list with **`A: DELETE`** + confirmation screen and safe in-place compaction.
-- **Page 4 — `BLOCK MAP 256`:** Interactive 16×16 color-coded map of all 256 physical 64 KB blocks showing block type, live page count, and erase count.
+- **Page 1 — `FLASH 16MB` Overview:** Visual stacked storage bar + exact KB/MB and 64 KB block counts for **Xtron OS**, **Arduboy FX** (`ABFXCART` + `ABFXGAME` / `0xAB`), **Arduboy Saves** (`ABFXSAVE`), **Game Boy ROMs** (`GBROMS01` / `0x6B`), **PICO-8 Carts** (`P8CART01` / `0x6D`), **GB/P8 Saves** (`GBSAVE01` / `P8SAVE01`), and **Free Space**.
+- **Page 2 — `ARDUBOY GAMES`:** Scrollable list of standalone `ABFXGAME` titles with **`A: DELETE`** + confirmation screen that immediately reclaims all 64 KB blocks of the deleted game.
+- **Page 3 — `GAME BOY ROMS`:** Scrollable per-ROM size list with **`A: DELETE`** + confirmation screen and safe in-place compaction that reclaims freed 64 KB blocks immediately.
+- **Page 4 — `PICO-8 CARTS`:** Scrollable per-cart size list with **`A: DELETE`** + confirmation screen and safe in-place compaction.
+- **Page 5 — `BLOCK MAP 256`:** Interactive 16×16 color-coded map of all 256 physical 64 KB blocks showing block type, live page count, and erase count.
 
 ## Controls
 | Button | Action |

@@ -427,36 +427,54 @@ enum BlockKind : uint8_t {
     BK_SPARE,
     BK_XTRON,
     BK_ARDUBOY,
+    BK_AB_SAVE,
     BK_GB_ROM,
     BK_GB_SAVE,
     BK_P8_CART,
     BK_P8_SAVE,
 };
 
-static const uint16_t KIND_COLOR[10] = {
+static const uint16_t KIND_COLOR[11] = {
     0x4208u, /* UNKNOWN: dark gray */
     0x2104u, /* FREE: charcoal */
     0x3186u, /* RECLAIM: slate */
     0x632Cu, /* SPARE: mid gray */
     0xFFE0u, /* XTRON: yellow */
     0x07FFu, /* ARDUBOY: cyan */
+    0x7FFFu, /* AB_SAVE: light cyan */
     0x07E0u, /* GB_ROM: green */
     0x87F0u, /* GB_SAVE: mint */
     0xFBB5u, /* P8_CART: pink */
     0xFD00u, /* P8_SAVE: orange */
 };
 
-static const char *KIND_NAME[10] = {
-    "RAW", "FREE", "DEL", "SPARE", "XTRON", "ARDUFX", "GB ROM", "GB SAV", "PICO-8", "P8 SAV"
+static const char *KIND_NAME[11] = {
+    "RAW", "FREE", "DEL", "SPARE", "XTRON", "ARDUFX", "AB SAV", "GB ROM", "GB SAV", "PICO-8", "P8 SAV"
 };
 
 typedef struct {
     char     name[32];
     uint32_t offset;
-    uint32_t field2;       /* GB: size_bytes, PICO-8: lua_len */
+    uint32_t field2;       /* GB: size_bytes, PICO-8: lua_len, Arduboy: game_id */
     uint8_t  reserved[24];
     uint32_t size_bytes;   /* Display / total byte size */
 } ItemEntry;
+
+typedef struct {
+    char     magic[8];
+    uint32_t game_id;
+    uint8_t  category;
+    uint8_t  part_idx;
+    uint8_t  part_cnt;
+    uint8_t  reserved;
+    uint16_t prog_bytes;
+    uint16_t orig_prog_page;
+    uint32_t data_bytes;
+    uint32_t fx_orig_base;
+    uint32_t payload_len;
+    uint32_t crc32;
+    char     title[24];
+} __attribute__((packed)) AbGamePartHdr;
 
 static uint8_t g_chunk_buf[CHUNK_PAYLOAD]; /* 64 KB buffer for safe in-place pack compaction */
 
@@ -472,14 +490,17 @@ static uint32_t calc_crc32(const uint8_t *data, uint32_t len) {
 typedef struct {
     uint8_t   jedec[3];
     uint16_t  valid_ftl;
-    uint16_t  counts[10];
+    uint16_t  counts[11];
     uint8_t   block_kind[256];
     uint32_t  block_erases[256];
     uint16_t  block_live_pages[256];
+    uint32_t  block_ab_game_id[256];
     uint16_t  gb_chunk_phys[220];
     uint32_t  gb_total_size;
     uint16_t  p8_chunk_phys[220];
     uint32_t  p8_total_size;
+    ItemEntry ab_games[64];
+    uint32_t  ab_game_count;
     ItemEntry gb_roms[63];
     uint32_t  gb_rom_count;
     ItemEntry p8_carts[63];
@@ -517,7 +538,7 @@ static void scan_flash() {
     for (int i = 0; i < 220; i++) { g_rep.gb_chunk_phys[i] = 0xFFFFu; g_rep.p8_chunk_phys[i] = 0xFFFFu; }
     ext_flash_read_jedec(g_rep.jedec);
 
-    uint8_t hdr[20], stat[256], ch[24];
+    uint8_t hdr[20], stat[256], ch[64];
 
     for (uint32_t p = 0; p < 256u; p++) {
         uint32_t base = p << 16;
@@ -558,11 +579,37 @@ static void scan_flash() {
             kind = BK_FREE;
         } else if (!has_live) {
             kind = BK_RECLAIM;
-        } else if (uniform_tag && (first_tag == 0xABu || first_tag == 0x6Bu || first_tag == 0x6Cu || first_tag == 0x6Du || first_tag == 0x6Eu)) {
+        } else if (first_tag == 0xABu) {
             ext_flash_read_raw(base + 256u, ch, sizeof(ch));
-            if (first_tag == 0xABu && memcmp(ch, "ABFXCART", 8) == 0) {
+            if (uniform_tag && memcmp(ch, "ABFXCART", 8) == 0) {
                 kind = BK_ARDUBOY;
-            } else if (first_tag == 0x6Bu && memcmp(ch, "GBROMS01", 8) == 0) {
+            } else if (uniform_tag && memcmp(ch, "ABFXGAME", 8) == 0) {
+                kind = BK_ARDUBOY;
+                AbGamePartHdr gh;
+                memcpy(&gh, ch, sizeof(gh));
+                if (gh.game_id != 0) {
+                    g_rep.block_ab_game_id[p] = gh.game_id;
+                    int slot = -1;
+                    for (uint32_t gi = 0; gi < g_rep.ab_game_count; gi++) {
+                        if (g_rep.ab_games[gi].field2 == gh.game_id) { slot = (int)gi; break; }
+                    }
+                    if (slot < 0 && g_rep.ab_game_count < 64u) {
+                        slot = (int)g_rep.ab_game_count++;
+                        memset(&g_rep.ab_games[slot], 0, sizeof(ItemEntry));
+                        memcpy(g_rep.ab_games[slot].name, gh.title, 23u);
+                        g_rep.ab_games[slot].name[23] = '\0';
+                        g_rep.ab_games[slot].field2 = gh.game_id;
+                    }
+                    if (slot >= 0) {
+                        g_rep.ab_games[slot].size_bytes += 65536u;
+                    }
+                }
+            } else if (memcmp(ch, "ABFXSAVE", 8) == 0) {
+                kind = BK_AB_SAVE;
+            }
+        } else if (uniform_tag && (first_tag == 0x6Bu || first_tag == 0x6Cu || first_tag == 0x6Du || first_tag == 0x6Eu)) {
+            ext_flash_read_raw(base + 256u, ch, 24u);
+            if (first_tag == 0x6Bu && memcmp(ch, "GBROMS01", 8) == 0) {
                 kind = BK_GB_ROM;
                 uint32_t ci = rd_le32(ch + 8);
                 if (ci < 220u) g_rep.gb_chunk_phys[ci] = (uint16_t)p;
@@ -767,14 +814,26 @@ static int delete_pack_item(int is_p8, uint32_t del_idx) {
     return 0;
 }
 
+/* Delete all 64 KB blocks belonging to standalone Arduboy game `game_id` ("ABFXGAME") */
+static int delete_arduboy_game(uint32_t game_id) {
+    if (game_id == 0) return -1;
+    int erased = 0;
+    for (uint32_t p = 0; p < 256u; p++) {
+        if (g_rep.block_kind[p] == BK_ARDUBOY && g_rep.block_ab_game_id[p] == game_id) {
+            if (safe_erase_block((uint16_t)p, "ABFXGAME") == 0) erased++;
+        }
+    }
+    return (erased > 0) ? 0 : -2;
+}
+
 /* ============================================================================
- * 4-Page Visual UI
+ * 5-Page Visual UI
  * ============================================================================ */
 
 static void draw_header(const char *title, int page) {
     fb_clear(0x0000u);
     fb_draw_str(6, 4, title, 0xFFFFu);
-    char pg[6] = { (char)('1' + page), '/', '4', '\0' };
+    char pg[6] = { (char)('1' + page), '/', '5', '\0' };
     fb_draw_str_right(154, 4, pg, 0x8410u);
     fb_fill_rect(6, 13, 148, 1, 0x2945u);
 }
@@ -785,9 +844,9 @@ static void draw_page_overview() {
     /* Stacked color-coded storage bar (148 px wide = 256 blocks) */
     int bx = 6, bar_w = 148;
     fb_fill_rect(bx, 18, bar_w, 10, 0x2104u);
-    static const uint8_t ORDER[6] = { BK_XTRON, BK_ARDUBOY, BK_GB_ROM, BK_GB_SAVE, BK_P8_CART, BK_P8_SAVE };
+    static const uint8_t ORDER[7] = { BK_XTRON, BK_ARDUBOY, BK_AB_SAVE, BK_GB_ROM, BK_GB_SAVE, BK_P8_CART, BK_P8_SAVE };
     int cur_x = bx;
-    for (int i = 0; i < 6; i++) {
+    for (int i = 0; i < 7; i++) {
         uint8_t k = ORDER[i];
         uint32_t cnt = g_rep.counts[k];
         if (cnt == 0) continue;
@@ -804,13 +863,14 @@ static void draw_page_overview() {
     /* 7-row breakdown */
     struct Row { uint8_t kind; const char *label; uint32_t blocks; uint32_t extra_cnt; };
     uint32_t free_total = (uint32_t)g_rep.counts[BK_FREE] + (uint32_t)g_rep.counts[BK_RECLAIM];
+    uint32_t gb_p8_sav  = (uint32_t)g_rep.counts[BK_GB_SAVE] + (uint32_t)g_rep.counts[BK_P8_SAVE];
     Row rows[7] = {
         { BK_XTRON,   "XTRON OS",   g_rep.counts[BK_XTRON],   0 },
-        { BK_ARDUBOY, "ARDUBOY FX", g_rep.counts[BK_ARDUBOY], 0 },
+        { BK_ARDUBOY, "ARDUBOY FX", g_rep.counts[BK_ARDUBOY], g_rep.ab_game_count },
+        { BK_AB_SAVE, "AB SAVES",   g_rep.counts[BK_AB_SAVE], 0 },
         { BK_GB_ROM,  "GAME BOY",   g_rep.counts[BK_GB_ROM],  g_rep.gb_rom_count },
-        { BK_GB_SAVE, "GB SAVES",   g_rep.counts[BK_GB_SAVE], 0 },
         { BK_P8_CART, "PICO-8",     g_rep.counts[BK_P8_CART], g_rep.p8_cart_count },
-        { BK_P8_SAVE, "P8 SAVES",   g_rep.counts[BK_P8_SAVE], 0 },
+        { BK_P8_SAVE, "GB/P8 SAV",  gb_p8_sav,                0 },
         { BK_FREE,    "FREE SPACE", free_total,               0 },
     };
 
@@ -924,7 +984,7 @@ static int confirm_delete_ui(const char *name, uint32_t size_bytes) {
 }
 
 static void draw_page_map(uint32_t sel_blk) {
-    draw_header("BLOCK MAP 256", 3);
+    draw_header("BLOCK MAP 256", 4);
 
     /* 16x16 grid of 5x5 tiles (6 px pitch = 96x96 px) at (6, 16) */
     for (uint32_t i = 0; i < 256u; i++) {
@@ -1011,11 +1071,15 @@ int main() {
     scan_flash();
 
     int page = 0;
+    uint32_t ab_sel = 0, ab_scroll = 0;
     uint32_t gb_sel = 0, gb_scroll = 0, p8_sel = 0, p8_scroll = 0, sel_blk = 0;
     uint8_t prev = read_buttons();
     int dirty = 1;
 
     while (1) {
+        if (g_rep.ab_game_count > 0 && ab_sel >= g_rep.ab_game_count) ab_sel = g_rep.ab_game_count - 1u;
+        if (ab_sel < ab_scroll) ab_scroll = ab_sel;
+        if (ab_sel >= ab_scroll + 7u) ab_scroll = ab_sel - 6u;
         if (g_rep.gb_rom_count > 0 && gb_sel >= g_rep.gb_rom_count) gb_sel = g_rep.gb_rom_count - 1u;
         if (gb_sel < gb_scroll) gb_scroll = gb_sel;
         if (gb_sel >= gb_scroll + 7u) gb_scroll = gb_sel - 6u;
@@ -1026,8 +1090,9 @@ int main() {
         if (dirty) {
             dirty = 0;
             if (page == 0) draw_page_overview();
-            else if (page == 1) draw_page_list("GAME BOY ROMS", 1, g_rep.gb_roms, g_rep.gb_rom_count, g_rep.counts[BK_GB_ROM], 0x07E0u, gb_sel, gb_scroll);
-            else if (page == 2) draw_page_list("PICO-8 CARTS", 2, g_rep.p8_carts, g_rep.p8_cart_count, g_rep.counts[BK_P8_CART], 0xFBB5u, p8_sel, p8_scroll);
+            else if (page == 1) draw_page_list("ARDUBOY GAMES", 1, g_rep.ab_games, g_rep.ab_game_count, g_rep.counts[BK_ARDUBOY], 0x07FFu, ab_sel, ab_scroll);
+            else if (page == 2) draw_page_list("GAME BOY ROMS", 2, g_rep.gb_roms, g_rep.gb_rom_count, g_rep.counts[BK_GB_ROM], 0x07E0u, gb_sel, gb_scroll);
+            else if (page == 3) draw_page_list("PICO-8 CARTS",  3, g_rep.p8_carts, g_rep.p8_cart_count, g_rep.counts[BK_P8_CART], 0xFBB5u, p8_sel, p8_scroll);
             else draw_page_map(sel_blk);
             lcd_present();
         }
@@ -1036,18 +1101,25 @@ int main() {
         uint8_t pressed = (uint8_t)(cur & ~prev);
         prev = cur;
 
-        if (pressed & (BTN_LEFT | BTN_BACK))  { page = (page + 3) & 3; dirty = 1; }
-        if (pressed & (BTN_RIGHT | BTN_MENU)) { page = (page + 1) & 3; dirty = 1; }
+        if (pressed & (BTN_LEFT | BTN_BACK))  { page = (page + 4) % 5; dirty = 1; }
+        if (pressed & (BTN_RIGHT | BTN_MENU)) { page = (page + 1) % 5; dirty = 1; }
         if (pressed & BTN_B) { backlight_set_level((g_bl_level + 1) % 5); }
         if (pressed & BTN_A) {
-            if (page == 1 && g_rep.gb_rom_count > 0) {
+            if (page == 1 && g_rep.ab_game_count > 0) {
+                if (confirm_delete_ui(g_rep.ab_games[ab_sel].name, g_rep.ab_games[ab_sel].size_bytes)) {
+                    fb_clear(0x0000u); fb_draw_str(22, 56, "DELETING GAME...", 0xF809u); lcd_present();
+                    delete_arduboy_game(g_rep.ab_games[ab_sel].field2);
+                    scan_flash();
+                }
+                prev = read_buttons(); dirty = 1;
+            } else if (page == 2 && g_rep.gb_rom_count > 0) {
                 if (confirm_delete_ui(g_rep.gb_roms[gb_sel].name, g_rep.gb_roms[gb_sel].size_bytes)) {
                     fb_clear(0x0000u); fb_draw_str(26, 56, "DELETING ROM...", 0xF809u); lcd_present();
                     delete_pack_item(0, gb_sel);
                     scan_flash();
                 }
                 prev = read_buttons(); dirty = 1;
-            } else if (page == 2 && g_rep.p8_cart_count > 0) {
+            } else if (page == 3 && g_rep.p8_cart_count > 0) {
                 if (confirm_delete_ui(g_rep.p8_carts[p8_sel].name, g_rep.p8_carts[p8_sel].size_bytes)) {
                     fb_clear(0x0000u); fb_draw_str(22, 56, "DELETING CART...", 0xF809u); lcd_present();
                     delete_pack_item(1, p8_sel);
@@ -1059,13 +1131,16 @@ int main() {
                 scan_flash(); dirty = 1;
             }
         }
-        if (page == 1 && g_rep.gb_rom_count > 0) {
+        if (page == 1 && g_rep.ab_game_count > 0) {
+            if (pressed & BTN_UP)   { ab_sel = (ab_sel == 0) ? (g_rep.ab_game_count - 1u) : (ab_sel - 1u); dirty = 1; }
+            if (pressed & BTN_DOWN) { ab_sel = (ab_sel + 1u) % g_rep.ab_game_count; dirty = 1; }
+        } else if (page == 2 && g_rep.gb_rom_count > 0) {
             if (pressed & BTN_UP)   { gb_sel = (gb_sel == 0) ? (g_rep.gb_rom_count - 1u) : (gb_sel - 1u); dirty = 1; }
             if (pressed & BTN_DOWN) { gb_sel = (gb_sel + 1u) % g_rep.gb_rom_count; dirty = 1; }
-        } else if (page == 2 && g_rep.p8_cart_count > 0) {
+        } else if (page == 3 && g_rep.p8_cart_count > 0) {
             if (pressed & BTN_UP)   { p8_sel = (p8_sel == 0) ? (g_rep.p8_cart_count - 1u) : (p8_sel - 1u); dirty = 1; }
             if (pressed & BTN_DOWN) { p8_sel = (p8_sel + 1u) % g_rep.p8_cart_count; dirty = 1; }
-        } else if (page == 3) {
+        } else if (page == 4) {
             if (pressed & BTN_UP)   { sel_blk = (sel_blk + 255u) & 255u; dirty = 1; }
             if (pressed & BTN_DOWN) { sel_blk = (sel_blk + 1u) & 255u; dirty = 1; }
         }
