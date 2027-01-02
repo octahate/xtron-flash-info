@@ -1,5 +1,5 @@
 /*
- * Xtron Pro 16 MB SPI Flash Storage Inspector (100% Read-Only)
+ * Xtron Pro 16 MB SPI Flash Storage Manager
  *
  * Safely inspects the Ovobot W25Q128 16 MB external SPI flash and shows:
  *   Page 1: Visual stacked storage bar + exact usage by system
@@ -8,7 +8,7 @@
  *   Page 3: Per-cart breakdown of all uploaded PICO-8 (.p8/.p8.png) carts
  *   Page 4: Interactive 16x16 physical block map (all 256 x 64 KB blocks)
  *
- * Strictly READ-ONLY: never issues any flash erase or program commands!
+ * Writes only when the user confirms a delete, or to finish one that was interrupted.
  */
 
 #include <stdint.h>
@@ -476,16 +476,9 @@ typedef struct {
     char     title[24];
 } __attribute__((packed)) AbGamePartHdr;
 
-static uint8_t g_chunk_buf[CHUNK_PAYLOAD]; /* 64 KB buffer for safe in-place pack compaction */
+static uint8_t g_chunk_buf[CHUNK_PAYLOAD]; /* 64 KB buffer for pack_delete.h */
 
-static uint32_t calc_crc32(const uint8_t *data, uint32_t len) {
-    uint32_t crc = 0xFFFFFFFFu;
-    for (uint32_t i = 0; i < len; i++) {
-        crc ^= data[i];
-        for (int b = 0; b < 8; b++) crc = (crc >> 1) ^ (0xEDB88320u & (uint32_t)-(int32_t)(crc & 1u));
-    }
-    return ~crc;
-}
+#include "pack_delete.h"
 
 typedef struct {
     uint8_t   jedec[3];
@@ -563,16 +556,18 @@ static void scan_flash() {
 
         ext_flash_read_raw(base + 0xFF00u, stat, 256u);
         int all_ff = 1, has_live = 0;
-        uint8_t first_tag = stat[1];
+        /* Xtron system software can wipe single labels (0x00): ignore a few of those */
+        uint8_t first_tag = stat[1] ? stat[1] : stat[2];
         int uniform_tag = 1;
         uint16_t live_cnt = 0;
         for (int pg = 1; pg <= 254; pg++) {
             uint8_t s = stat[pg];
             if (s != 0xFFu) all_ff = 0;
             if (s != 0xFFu && s != 0x00u) { has_live = 1; live_cnt++; }
-            if (s != first_tag) uniform_tag = 0;
+            if (s != first_tag && s != 0x00u) uniform_tag = 0;
         }
         g_rep.block_live_pages[p] = live_cnt;
+        if (live_cnt < 192) uniform_tag = 0;
 
         uint8_t kind = BK_XTRON;
         if (all_ff) {
@@ -670,161 +665,7 @@ static void scan_flash() {
     }
 }
 
-/* Safely erase one physical block belonging to `expected_magic` and re-stamp FTL header */
-static int safe_erase_block(uint16_t phys, const char expected_magic[8]) {
-    uint32_t base = (uint32_t)phys << 16;
-    uint8_t hdr[20], verify[20], ch[8];
-    ext_flash_read_raw(base, hdr, 20u);
-    if (rd_le32(hdr) != FTL_MAGIC || rd_le32(hdr + 16) != FTL_VALID) return -1;
-    ext_flash_read_raw(base + 256u, ch, 8u);
-    if (memcmp(ch, expected_magic, 8u) != 0) return -2;
-    uint32_t ec = rd_le32(hdr + 8) + 1u;
-    hdr[8] = (uint8_t)ec; hdr[9] = (uint8_t)(ec >> 8);
-    hdr[10] = (uint8_t)(ec >> 16); hdr[11] = (uint8_t)(ec >> 24);
-    if (ext_flash_erase_64k(base) != 0) return -3;
-    if (ext_flash_prog_page(base, hdr, 20u) != 0) return -4;
-    ext_flash_read_raw(base, verify, 20u);
-    if (memcmp(hdr, verify, 20u) != 0) return -5;
-    return 0;
-}
-
-/* Safely rewrite physical block `phys` with a new compacted chunk payload */
-static int safe_rewrite_chunk_block(uint16_t phys, const char magic[8], uint8_t tag,
-                                    uint32_t chunk_idx, uint32_t total_size,
-                                    const uint8_t *payload, uint32_t chunk_len) {
-    if (safe_erase_block(phys, magic) != 0) return -1;
-    uint32_t base = (uint32_t)phys << 16;
-    uint8_t page[256], stat[256];
-
-    memset(page, 0xFF, sizeof(page));
-    memcpy(page, magic, 8u);
-    uint32_t crc = calc_crc32(payload, chunk_len);
-    memcpy(page + 8,  &chunk_idx,  4u);
-    memcpy(page + 12, &total_size, 4u);
-    memcpy(page + 16, &chunk_len,  4u);
-    memcpy(page + 20, &crc,        4u);
-    if (ext_flash_prog_page(base + 256u, page, 256u) != 0) return -2;
-
-    uint32_t written = 0;
-    for (uint32_t pg = 2u; pg <= 254u && written < chunk_len; pg++) {
-        uint32_t take = chunk_len - written;
-        if (take > 256u) take = 256u;
-        memset(page, 0xFF, sizeof(page));
-        memcpy(page, payload + written, take);
-        if (ext_flash_prog_page(base + pg * 256u, page, 256u) != 0) return -3;
-        written += take;
-    }
-
-    memset(stat, 0xFF, sizeof(stat));
-    for (int pg = 1; pg <= 254; pg++) stat[pg] = tag;
-    if (ext_flash_prog_page(base + 0xFF00u, stat, 256u) != 0) return -4;
-    return 0;
-}
-
-/* Delete item `del_idx` from GB (is_p8=0) or PICO-8 (is_p8=1) pack, compacting in-place
- * and reclaiming all freed 64 KB blocks back to Ovobot FTL FREE! */
-static int delete_pack_item(int is_p8, uint32_t del_idx) {
-    const char *chunk_magic = is_p8 ? "P8CART01" : "GBROMS01";
-    const char *pack_magic  = is_p8 ? "P8PACK01" : "GBPACK01";
-    uint8_t     tag         = is_p8 ? 0x6Du : 0x6Bu;
-    uint32_t    align       = is_p8 ? 256u  : 16384u;
-    const uint16_t *old_map = is_p8 ? g_rep.p8_chunk_phys : g_rep.gb_chunk_phys;
-    uint32_t    old_total   = is_p8 ? g_rep.p8_total_size : g_rep.gb_total_size;
-    uint32_t    old_count   = is_p8 ? g_rep.p8_cart_count : g_rep.gb_rom_count;
-    const ItemEntry *items  = is_p8 ? g_rep.p8_carts : g_rep.gb_roms;
-
-    if (del_idx >= old_count || old_count == 0) return -1;
-    uint32_t old_chunks = (old_total + CHUNK_PAYLOAD - 1u) / CHUNK_PAYLOAD;
-
-    /* Deleting the last remaining item: simply erase all pack blocks! */
-    if (old_count == 1u) {
-        for (uint32_t ci = 0; ci < old_chunks; ci++) {
-            if (old_map[ci] != 0xFFFFu) safe_erase_block(old_map[ci], chunk_magic);
-        }
-        return 0;
-    }
-
-    /* Build surviving item table with new contiguous offsets */
-    static ItemEntry keep[63];
-    static uint32_t  keep_old_off[63];
-    static uint32_t  keep_padded[63];
-    uint32_t hdr_size = is_p8 ? 4096u : 16384u;
-    uint32_t new_count = 0;
-    uint32_t cur_off = hdr_size;
-    for (uint32_t i = 0; i < old_count; i++) {
-        if (i == del_idx) continue;
-        keep[new_count] = items[i];
-        keep_old_off[new_count] = items[i].offset;
-        keep[new_count].offset = cur_off;
-        uint32_t padded = (items[i].size_bytes + align - 1u) & ~(align - 1u);
-        keep_padded[new_count] = padded;
-        cur_off += padded;
-        new_count++;
-    }
-    uint32_t new_total  = cur_off;
-    uint32_t new_chunks = (new_total + CHUNK_PAYLOAD - 1u) / CHUNK_PAYLOAD;
-
-    /* Compact chunk by chunk: because new_offset <= old_offset for every surviving item,
-     * assembling chunk `ci` only reads from old chunks >= ci, so old_map[ci] can be
-     * safely overwritten in-place with ZERO extra free blocks required! */
-    for (uint32_t ci = 0; ci < new_chunks; ci++) {
-        uint32_t c_start = ci * CHUNK_PAYLOAD;
-        uint32_t c_len   = new_total - c_start;
-        if (c_len > CHUNK_PAYLOAD) c_len = CHUNK_PAYLOAD;
-        memset(g_chunk_buf, is_p8 ? 0x00 : 0xFF, c_len);
-
-        if (ci == 0) {
-            memset(g_chunk_buf, 0xFF, hdr_size);
-            memcpy(g_chunk_buf, pack_magic, 8u);
-            uint32_t zero = 0;
-            memcpy(g_chunk_buf + 8,  &new_count, 4u);
-            memcpy(g_chunk_buf + 12, &zero,      4u);
-            for (uint32_t k = 0; k < new_count; k++) {
-                uint8_t *e = g_chunk_buf + 16u + k * 64u;
-                memset(e, 0, 64u);
-                memcpy(e,      keep[k].name,     32u);
-                memcpy(e + 32, &keep[k].offset,   4u);
-                memcpy(e + 36, &keep[k].field2,   4u);
-                memcpy(e + 40, keep[k].reserved, 24u);
-            }
-        }
-
-        uint32_t c_end = c_start + c_len;
-        for (uint32_t k = 0; k < new_count; k++) {
-            uint32_t i_start = keep[k].offset;
-            uint32_t i_end   = i_start + keep[k].size_bytes;
-            if (i_end <= c_start || i_start >= c_end) continue;
-            uint32_t ov_s = (i_start > c_start) ? i_start : c_start;
-            uint32_t ov_e = (i_end   < c_end)   ? i_end   : c_end;
-            uint32_t take = ov_e - ov_s;
-            uint32_t src_off = keep_old_off[k] + (ov_s - i_start);
-            read_chunk_stream(old_map, old_total, src_off, g_chunk_buf + (ov_s - c_start), take);
-        }
-
-        if (old_map[ci] == 0xFFFFu) return -2;
-        if (safe_rewrite_chunk_block(old_map[ci], chunk_magic, tag, ci, new_total, g_chunk_buf, c_len) != 0) {
-            return -3;
-        }
-    }
-
-    /* Reclaim any trailing blocks that are no longer needed! */
-    for (uint32_t ci = new_chunks; ci < old_chunks; ci++) {
-        if (old_map[ci] != 0xFFFFu) safe_erase_block(old_map[ci], chunk_magic);
-    }
-    return 0;
-}
-
-/* Delete all 64 KB blocks belonging to standalone Arduboy game `game_id` ("ABFXGAME") */
-static int delete_arduboy_game(uint32_t game_id) {
-    if (game_id == 0) return -1;
-    int erased = 0;
-    for (uint32_t p = 0; p < 256u; p++) {
-        if (g_rep.block_kind[p] == BK_ARDUBOY && g_rep.block_ab_game_id[p] == game_id) {
-            if (safe_erase_block((uint16_t)p, "ABFXGAME") == 0) erased++;
-        }
-    }
-    return (erased > 0) ? 0 : -2;
-}
+/* Deleting lives in pack_delete.h (power-safe, tested on a PC) */
 
 /* ============================================================================
  * 5-Page Visual UI
@@ -953,6 +794,37 @@ static uint8_t read_buttons() {
     return m;
 }
 
+static void delete_progress(uint32_t done, uint32_t total) {
+    static uint32_t last = 0;
+    if (total == 0) { /* still checking */
+        if (HAL_GetTick() - last < 400u) return;
+        fb_clear(0x0000u); fb_draw_str(26, 56, "CHECKING GAMES...", 0x07FFu);
+    } else {
+        fb_clear(0x0000u); fb_draw_str(40, 46, "DELETING...", 0xF809u);
+        fb_draw_rect(20, 62, 120, 8, 0x8410u);
+        fb_fill_rect(21, 63, (int)(118u * done / total), 6, 0xF809u);
+        fb_draw_str(20, 84, "DON'T SWITCH OFF", 0x8410u);
+    }
+    last = HAL_GetTick();
+    lcd_present();
+}
+
+/* Says why nothing was deleted, and waits for a button */
+static void show_delete_result(int r) {
+    if (r == PD_OK || r == PD_NOTHING) return;
+    fb_clear(0x0000u);
+    fb_draw_str(30, 30, "DELETE STOPPED", 0xF800u);
+    fb_draw_str(10, 54, r == PD_E_INCOMPLETE ? "A BLOCK IS DAMAGED" :
+                        r == PD_E_LEFTOVERS  ? "OLD BLOCKS PRESENT" :
+                        r == PD_E_MAP        ? "STORAGE TABLE ODD" :
+                        r == PD_E_FLASH      ? "FLASH WRITE FAILED" : "GAME LIST ODD", 0xFFE0u);
+    fb_draw_str(10, 70, "USE PC UPLOAD TOOL", 0xFFFFu);
+    fb_draw_str(10, 100, "PRESS A BUTTON", 0x07E0u);
+    lcd_present();
+    while (read_buttons()) HAL_Delay(25);
+    while (!read_buttons()) HAL_Delay(25);
+}
+
 static int confirm_delete_ui(const char *name, uint32_t size_bytes) {
     fb_clear(0x0000u);
     fb_fill_rect(6, 10, 148, 16, 0x6000u);
@@ -1068,6 +940,11 @@ int main() {
     fb_clear(0x0000u);
     fb_draw_str(26, 56, "SCANNING FLASH...", 0x07FFu);
     lcd_present();
+    g_pd.rd = ext_flash_read_raw; g_pd.pr = ext_flash_prog_page; g_pd.er = ext_flash_erase_64k;
+    g_pd.buf = g_chunk_buf; g_pd.progress = delete_progress;
+    /* A delete cut short by a power loss is finished here; otherwise nothing is written */
+    int rr = pd_resume(0x6Bu, "GBROMS01"); if (rr != PD_E_MAP) show_delete_result(rr);
+    rr = pd_resume(0x6Du, "P8CART01");     if (rr != PD_E_MAP) show_delete_result(rr);
     scan_flash();
 
     int page = 0;
@@ -1108,21 +985,21 @@ int main() {
             if (page == 1 && g_rep.ab_game_count > 0) {
                 if (confirm_delete_ui(g_rep.ab_games[ab_sel].name, g_rep.ab_games[ab_sel].size_bytes)) {
                     fb_clear(0x0000u); fb_draw_str(22, 56, "DELETING GAME...", 0xF809u); lcd_present();
-                    delete_arduboy_game(g_rep.ab_games[ab_sel].field2);
+                    show_delete_result(pd_delete_arduboy(g_rep.ab_games[ab_sel].field2));
                     scan_flash();
                 }
                 prev = read_buttons(); dirty = 1;
             } else if (page == 2 && g_rep.gb_rom_count > 0) {
                 if (confirm_delete_ui(g_rep.gb_roms[gb_sel].name, g_rep.gb_roms[gb_sel].size_bytes)) {
                     fb_clear(0x0000u); fb_draw_str(26, 56, "DELETING ROM...", 0xF809u); lcd_present();
-                    delete_pack_item(0, gb_sel);
+                    show_delete_result(pd_delete(0x6Bu, "GBROMS01", "GBPACK01", gb_sel, g_rep.gb_roms[gb_sel].name, g_rep.gb_roms[gb_sel].offset));
                     scan_flash();
                 }
                 prev = read_buttons(); dirty = 1;
             } else if (page == 3 && g_rep.p8_cart_count > 0) {
                 if (confirm_delete_ui(g_rep.p8_carts[p8_sel].name, g_rep.p8_carts[p8_sel].size_bytes)) {
                     fb_clear(0x0000u); fb_draw_str(22, 56, "DELETING CART...", 0xF809u); lcd_present();
-                    delete_pack_item(1, p8_sel);
+                    show_delete_result(pd_delete(0x6Du, "P8CART01", "P8PACK01", p8_sel, g_rep.p8_carts[p8_sel].name, g_rep.p8_carts[p8_sel].offset));
                     scan_flash();
                 }
                 prev = read_buttons(); dirty = 1;
